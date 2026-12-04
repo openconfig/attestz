@@ -93,7 +93,13 @@ message AttestResponse {
   // TPM 2.0: Owner Initial Attestation Key - oiak_cert
   AttestationCert attestation_cert = 7;
 
-  // [Optional] An event log using the TCG Canonical Event Log format.
+  // [Optional] An event log using the TCG PC Client Platform Firmware Profile
+  // (TPM 2.0 Crypto Agile Log Entry Format: `TCG_PCR_EVENT2` entries preceded
+  // by a `Spec ID Event03` header).
+  // See section 5.2 of
+  // https://trustedcomputinggroup.org/wp-content/uploads/EFI-Protocol-Specification-rev13-160330final.pdf#page=15 protolint:disable:this MAX_LINE_LENGTH
+  // and the TCG PC Client Platform Firmware Profile Specification.
+  // Contents should be unencoded, raw bytes.
   bytes eventlog_bytes = 8;
 
   enum AttestationFormat {
