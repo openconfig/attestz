@@ -23,8 +23,8 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/sha512"
+	_ "crypto/sha256"
+	_ "crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -290,7 +290,7 @@ func TestGenerateNonce(t *testing.T) {
 	}
 }
 
-func generateTestCertPEMWithEKU(t *testing.T, priv crypto.Signer, extKeyUsage []x509.ExtKeyUsage) string {
+func testCertPEM(t *testing.T, priv crypto.Signer, extKeyUsage []x509.ExtKeyUsage) string {
 	t.Helper()
 	template := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -309,7 +309,7 @@ func generateTestCertPEMWithEKU(t *testing.T, priv crypto.Signer, extKeyUsage []
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
-func createMockRSATPMTPublic(pub *rsa.PublicKey) *tpm2.TPMTPublic {
+func rsaTPMTPublic(pub *rsa.PublicKey) *tpm2.TPMTPublic {
 	return &tpm2.TPMTPublic{
 		Type:    tpm2.TPMAlgRSA,
 		NameAlg: tpm2.TPMAlgSHA256,
@@ -331,7 +331,7 @@ func createMockRSATPMTPublic(pub *rsa.PublicKey) *tpm2.TPMTPublic {
 	}
 }
 
-func createMockECDSATPMTPublic(t *testing.T, pub *ecdsa.PublicKey) *tpm2.TPMTPublic {
+func ecdsaTPMTPublic(t *testing.T, pub *ecdsa.PublicKey) *tpm2.TPMTPublic {
 	t.Helper()
 	coordLen := (pub.Curve.Params().BitSize + 7) / 8
 	pubBytes, err := pub.Bytes()
@@ -361,26 +361,26 @@ func createMockECDSATPMTPublic(t *testing.T, pub *ecdsa.PublicKey) *tpm2.TPMTPub
 	}
 }
 
-func buildSimulatedQuoteAndSig(t *testing.T, priv crypto.Signer, pcr0Val, nonce []byte, hashAlgo cpb.Tpm20HashAlgo) ([]byte, []byte) {
+func simulatedQuoteAndSignature(t *testing.T, priv crypto.Signer, pcr0Val, nonce []byte, hashAlgo cpb.Tpm20HashAlgo) ([]byte, []byte) {
 	t.Helper()
 	var (
 		tpmHash    tpm2.TPMIAlgHash
 		cryptoHash crypto.Hash
-		pcrDigest  []byte
 	)
 	switch hashAlgo {
 	case cpb.Tpm20HashAlgo_TPM_2_0_HASH_ALGO_SHA256:
 		tpmHash = tpm2.TPMAlgSHA256
 		cryptoHash = crypto.SHA256
-		sum := sha256.Sum256(pcr0Val)
-		pcrDigest = sum[:]
 	case cpb.Tpm20HashAlgo_TPM_2_0_HASH_ALGO_SHA384:
 		tpmHash = tpm2.TPMAlgSHA384
 		cryptoHash = crypto.SHA384
-		sum := sha512.Sum384(pcr0Val)
-		pcrDigest = sum[:]
 	default:
-		t.Fatalf("unsupported hash algorithm %v", hashAlgo)
+		t.Fatalf("simulatedQuoteAndSignature: unsupported hash algorithm %v", hashAlgo)
+	}
+	digest := func(data []byte) []byte {
+		h := cryptoHash.New()
+		h.Write(data)
+		return h.Sum(nil)
 	}
 
 	attest := tpm2.TPMSAttest{
@@ -399,21 +399,12 @@ func buildSimulatedQuoteAndSig(t *testing.T, priv crypto.Signer, pcr0Val, nonce 
 						},
 					},
 				},
-				PCRDigest: tpm2.TPM2BDigest{Buffer: pcrDigest},
+				PCRDigest: tpm2.TPM2BDigest{Buffer: digest(pcr0Val)},
 			},
 		),
 	}
 	quoted := tpm2.Marshal(attest)
-
-	var quotedHash []byte
-	switch hashAlgo {
-	case cpb.Tpm20HashAlgo_TPM_2_0_HASH_ALGO_SHA256:
-		sum := sha256.Sum256(quoted)
-		quotedHash = sum[:]
-	case cpb.Tpm20HashAlgo_TPM_2_0_HASH_ALGO_SHA384:
-		sum := sha512.Sum384(quoted)
-		quotedHash = sum[:]
-	}
+	quotedHash := digest(quoted)
 
 	var tpmSig tpm2.TPMTSignature
 	switch k := priv.(type) {
@@ -449,7 +440,7 @@ func buildSimulatedQuoteAndSig(t *testing.T, priv crypto.Signer, pcr0Val, nonce 
 			),
 		}
 	default:
-		t.Fatalf("unsupported signer type %T", priv)
+		t.Fatalf("simulatedQuoteAndSignature: unsupported signer type %T", priv)
 	}
 	return quoted, tpm2.Marshal(tpmSig)
 }
@@ -464,14 +455,14 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 		t.Fatalf("ecdsa.GenerateKey() error: %v", err)
 	}
 	// Generate RSA and ECDSA oIAK certificates without ExtKeyUsageServerAuth (only ExtKeyUsageClientAuth).
-	rsaNoServerAuthOIAKPEM := generateTestCertPEMWithEKU(t, rsaPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
-	ecdsaNoServerAuthOIAKPEM := generateTestCertPEMWithEKU(t, ecdsaPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	rsaNoServerAuthOIAKPEM := testCertPEM(t, rsaPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	ecdsaNoServerAuthOIAKPEM := testCertPEM(t, ecdsaPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 
 	untrustedPriv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa.GenerateKey() error: %v", err)
 	}
-	untrustedOIAKPEM := generateTestCertPEMWithEKU(t, untrustedPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	untrustedOIAKPEM := testCertPEM(t, untrustedPriv, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 
 	trustedPool := x509.NewCertPool()
 	if !trustedPool.AppendCertsFromPEM([]byte(rsaNoServerAuthOIAKPEM)) {
@@ -489,8 +480,8 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 			return trustedPool
 		},
 	}
-	rsaTPMPublic := createMockRSATPMTPublic(&rsaPriv.PublicKey)
-	ecdsaTPMPublic := createMockECDSATPMTPublic(t, &ecdsaPriv.PublicKey)
+	rsaTPMPublic := rsaTPMTPublic(&rsaPriv.PublicKey)
+	ecdsaTPMPublic := ecdsaTPMTPublic(t, &ecdsaPriv.PublicKey)
 
 	tests := []struct {
 		name       string
@@ -503,7 +494,7 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 		wantMsgSub string
 	}{
 		{
-			name:      "Valid RSA oIAK without ServerAuth EKU (SHA-256)",
+			name:      "Valid RSA SHA256 oIAK without ServerAuth EKU",
 			oiakPEM:   rsaNoServerAuthOIAKPEM,
 			priv:      rsaPriv,
 			tpmPublic: rsaTPMPublic,
@@ -512,7 +503,7 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 			wantCode:  codes.OK,
 		},
 		{
-			name:      "Valid ECDSA oIAK without ServerAuth EKU (SHA-384)",
+			name:      "Valid ECDSA SHA384 oIAK without ServerAuth EKU",
 			oiakPEM:   ecdsaNoServerAuthOIAKPEM,
 			priv:      ecdsaPriv,
 			tpmPublic: ecdsaTPMPublic,
@@ -531,7 +522,7 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 			wantMsgSub: "oIAK certificate verification failed",
 		},
 		{
-			name:       "Invalid oIAK certificate (IsIAK=false)",
+			name:       "Invalid oIAK certificate",
 			oiakPEM:    rsaNoServerAuthOIAKPEM,
 			priv:       rsaPriv,
 			tpmPublic:  rsaTPMPublic,
@@ -562,7 +553,7 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 
 			client := &mockAttestzClient{
 				attestFn: func(ctx context.Context, in *apb.AttestRequest, opts ...grpc.CallOption) (*apb.AttestResponse, error) {
-					quoted, sig := buildSimulatedQuoteAndSig(t, tc.priv, pcr0Val, in.GetNonce(), tc.hashAlgo)
+					quoted, sig := simulatedQuoteAndSignature(t, tc.priv, pcr0Val, in.GetNonce(), tc.hashAlgo)
 					return &apb.AttestResponse{
 						AttestationCert: &apb.AttestResponse_AttestationCert{
 							Value: &apb.AttestResponse_AttestationCert_OiakCert{
@@ -576,12 +567,12 @@ func TestAttestControlCard_OIAKVerification(t *testing.T) {
 				},
 			}
 
-			gotStatus := s.attestControlCard(context.Background(), client, req, cpb.ControlCardRole_CONTROL_CARD_ROLE_ACTIVE, expectedPCRs, sortedIndices)
-			if codes.Code(gotStatus.GetCode()) != tc.wantCode {
-				t.Errorf("attestControlCard() code = %v, want %v (msg: %q)", codes.Code(gotStatus.GetCode()), tc.wantCode, gotStatus.GetMessage())
+			gotStatus := s.attestControlCard(t.Context(), client, req, cpb.ControlCardRole_CONTROL_CARD_ROLE_ACTIVE, expectedPCRs, sortedIndices)
+			if gotCode := codes.Code(gotStatus.GetCode()); gotCode != tc.wantCode {
+				t.Errorf("attestControlCard(hashAlgo=%v, isIAK=%v) code = %v, want %v (msg: %q)", tc.hashAlgo, tc.isIAK, gotCode, tc.wantCode, gotStatus.GetMessage())
 			}
 			if tc.wantMsgSub != "" && !strings.Contains(gotStatus.GetMessage(), tc.wantMsgSub) {
-				t.Errorf("attestControlCard() msg = %q, want substring %q", gotStatus.GetMessage(), tc.wantMsgSub)
+				t.Errorf("attestControlCard(hashAlgo=%v, isIAK=%v) msg = %q, want substring %q", tc.hashAlgo, tc.isIAK, gotStatus.GetMessage(), tc.wantMsgSub)
 			}
 		})
 	}
