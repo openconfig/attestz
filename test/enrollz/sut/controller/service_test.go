@@ -18,19 +18,24 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	cpb "github.com/openconfig/attestz/proto/common_definitions"
@@ -499,6 +504,174 @@ func TestFetchAndValidateControlCardCerts_AtomicCertRotationSupported(t *testing
 				if status.Code(err) != tc.wantCodes[role] {
 					t.Errorf("fetchAndValidateControlCardCerts(%v) code = %v, want %v (err: %v)", role, status.Code(err), tc.wantCodes[role], err)
 				}
+			}
+		})
+	}
+}
+
+// testCA issues certificates for TLS tests.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+func newTestCA(t *testing.T) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey() error: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Vendor CA"},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(1 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate() error: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate() error: %v", err)
+	}
+	return &testCA{cert: cert, key: key}
+}
+
+// issue returns the PEM-encoded certificate and private key of a new device leaf without SANs.
+func (ca *testCA) issue(t *testing.T, extKeyUsage []x509.ExtKeyUsage) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey() error: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "Test Device", SerialNumber: "12345678"},
+		NotBefore:    time.Now().Add(-1 * time.Hour),
+		NotAfter:     time.Now().Add(1 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  extKeyUsage,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate() error: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey() error: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+type fakeEnrollzServer struct {
+	epb.UnimplementedTpmEnrollzServiceServer
+	iakCertPEM    string
+	idevidCertPEM string
+}
+
+func (f *fakeEnrollzServer) GetIakCert(_ context.Context, req *epb.GetIakCertRequest) (*epb.GetIakCertResponse, error) {
+	return &epb.GetIakCertResponse{
+		ControlCardId: &cpb.ControlCardVendorId{
+			ControlCardRole:   req.GetControlCardSelection().GetRole(),
+			ControlCardSerial: "12345678",
+		},
+		IakCert:    f.iakCertPEM,
+		IdevidCert: f.idevidCertPEM,
+	}, nil
+}
+
+func (f *fakeEnrollzServer) RotateOIakCert(context.Context, *epb.RotateOIakCertRequest) (*epb.RotateOIakCertResponse, error) {
+	return &epb.RotateOIakCertResponse{}, nil
+}
+
+// TestEnrollDevice_DUTServerCert covers TLS verification of the IDevID cert presented by the DUT.
+func TestEnrollDevice_DUTServerCert(t *testing.T) {
+	trustedCA := newTestCA(t)
+	untrustedCA := newTestCA(t)
+
+	tests := []struct {
+		name       string
+		ca         *testCA
+		eku        []x509.ExtKeyUsage
+		wantCode   codes.Code
+		wantErrSub string
+	}{
+		{
+			name:     "clientAuth EKU without IP SAN",
+			ca:       trustedCA,
+			eku:      []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			wantCode: codes.OK,
+		},
+		{
+			name:     "serverAuth EKU without IP SAN",
+			ca:       trustedCA,
+			eku:      []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			wantCode: codes.OK,
+		},
+		{
+			name:       "Untrusted CA",
+			ca:         untrustedCA,
+			eku:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			wantCode:   codes.Unavailable,
+			wantErrSub: "failed to verify DUT TLS certificate",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idevidPEM, idevidKeyPEM := tc.ca.issue(t, tc.eku)
+			iakPEM, _ := tc.ca.issue(t, nil)
+			serverCert, err := tls.X509KeyPair(idevidPEM, idevidKeyPEM)
+			if err != nil {
+				t.Fatalf("tls.X509KeyPair() error: %v", err)
+			}
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen() error: %v", err)
+			}
+			server := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&serverCert)))
+			epb.RegisterTpmEnrollzServiceServer(server, &fakeEnrollzServer{
+				iakCertPEM:    string(iakPEM),
+				idevidCertPEM: string(idevidPEM),
+			})
+			go func() { _ = server.Serve(lis) }()
+			t.Cleanup(server.Stop)
+
+			trustBundle := x509.NewCertPool()
+			trustBundle.AddCert(trustedCA.cert)
+			s := New(&mockPKIProvider{
+				deviceTrustBundleFn: func() *x509.CertPool { return trustBundle },
+				generateClientCredentialsFn: func() ([]byte, []byte, error) {
+					certPEM, keyPEM := trustedCA.issue(t, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+					return certPEM, keyPEM, nil
+				},
+			})
+
+			host, port, err := net.SplitHostPort(lis.Addr().String())
+			if err != nil {
+				t.Fatalf("net.SplitHostPort() error: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			resp, err := s.EnrollDevice(ctx, &sutpb.EnrollDeviceRequest{
+				IpAddress:        host,
+				Port:             port,
+				ControlCardRoles: []cpb.ControlCardRole{cpb.ControlCardRole_CONTROL_CARD_ROLE_ACTIVE},
+			})
+			if err != nil {
+				t.Fatalf("EnrollDevice() unexpected error: %v", err)
+			}
+			if len(resp.GetCardResults()) != 1 {
+				t.Fatalf("EnrollDevice() returned %d card results, want 1", len(resp.GetCardResults()))
+			}
+			got := resp.GetCardResults()[0].GetStatus()
+			if codes.Code(got.GetCode()) != tc.wantCode || !strings.Contains(got.GetMessage(), tc.wantErrSub) {
+				t.Errorf("EnrollDevice() card status = %v, want code %v and message containing %q", got, tc.wantCode, tc.wantErrSub)
 			}
 		})
 	}

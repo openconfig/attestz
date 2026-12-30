@@ -138,9 +138,27 @@ func (s *Service) dialDUT(ctx context.Context, target string) (*grpc.ClientConn,
 		return nil, fmt.Errorf("failed to parse client certificate: %w", err)
 	}
 
+	deviceTrustBundle := s.pkiProvider.DeviceTrustBundle()
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{clientCert},
-		RootCAs:      s.pkiProvider.DeviceTrustBundle(),
+		// The DUT presents its IDevID cert, which is issued before its IP address or hostname is
+		// known and, per TCG, should have the clientAuth EKU rather than serverAuth. Go's default
+		// server verification rejects such certs, so VerifyConnection verifies the chain instead.
+		InsecureSkipVerify: true, //nolint:gosec // Replaced by VerifyConnection.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			opts := x509.VerifyOptions{
+				Roots:         deviceTrustBundle,
+				Intermediates: x509.NewCertPool(),
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			}
+			for _, cert := range cs.PeerCertificates[1:] {
+				opts.Intermediates.AddCert(cert)
+			}
+			if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+				return fmt.Errorf("failed to verify DUT TLS certificate: %w", err)
+			}
+			return nil
+		},
 	}
 
 	tlsCreds := credentials.NewTLS(tlsConfig)
